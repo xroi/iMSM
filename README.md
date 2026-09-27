@@ -1,19 +1,16 @@
 # iMSM: Interaction-Based Markov State Models
 
 **iMSM** is a computational framework for constructing interpretable Markov state models for 'fuzzy' biomolecular assemblies in which molecules continually form and break contacts. These models describe recurring interaction states and how the system moves between them. The key contribution is a way to represent a molecule's changing interaction environment: summarize which partners it contacts and how extensively it is engaged over short time windows. iMSM learns states from these interaction profiles, turning rapid contact exchange into a compact network whose states and transitions have a direct molecular interpretation.
-**iMSM** is a computational framework for constructing interpretable Markov state models for 'fuzzy' biomolecular assemblies in which molecules continually form and break contacts. These models describe recurring interaction states and how the system moves between them. The key contribution is a way to represent a molecule's changing interaction environment: summarize which partners it contacts and how extensively it is engaged over short time windows. iMSM learns states from these interaction profiles, turning rapid contact exchange into a compact network whose states and transitions have a direct molecular interpretation.
 
 This repository accompanies the manuscript:
 > **Learning interpretable kinetic models for biomolecular interaction networks**  
 > *Roi Eliasian, Yael Hazan, Timna Tzori, and Barak Raveh*  
-> *(In review)*
 > *(In review)*
 
 ---
 
 ## General Applicability & Method Overview
 
-iMSMs automate the identification of recurring interaction states and the estimation of their transition networks after the user chooses which molecular components to follow and what counts as an interaction.
 iMSMs automate the identification of recurring interaction states and the estimation of their transition networks after the user chooses which molecular components to follow and what counts as an interaction.
 
 ### When Can iMSM Be Applied?
@@ -22,17 +19,11 @@ The framework is not tied a specific system or a particular level of molecular d
 
 - The transitions between these interaction environments are approximately Markovian at an appropriate lag time $\tau$ (the next-state probabilities depend mainly on the current state rather than its history). This approximation is often reasonable in practice and can be assessed using standard kinetic validation tests.
 The framework is not tied a specific system or a particular level of molecular detail.  It is broadly applicable to molecular dynamics (MD) trajectories using either atomistic or coarse-grained models. It can be applied whenever:
-- The dynamics of interest can be represented by **recurring local interaction environments** around a chosen **focal entity**: the part of the system whose interactions you follow. This can be a selected group of atoms or residues, a domain, a molecule, or an entire molecular assembly. Examples include residues involved in transient binding between two proteins or a molecular complex within a larger dynamic biomolecular network, such as a condensate.
-
-- The transitions between these interaction environments are approximately Markovian at an appropriate lag time $\tau$ (the next-state probabilities depend mainly on the current state rather than its history). This approximation is often reasonable in practice and can be assessed using standard kinetic validation tests.
 
 By discretizing time-averaged interaction distributions, iMSMs coarse-grain over microscopic contact configurations that need not share the same local Cartesian geometry or contact network, provided they preserve the same statistical interaction pattern around the focal entity over a certain time window. Different molecular configurations can therefore belong to the same state if they have similar time-averaged patterns of interaction partners and degree of engagement. Examples include:
-By discretizing time-averaged interaction distributions, iMSMs coarse-grain over microscopic contact configurations that need not share the same local Cartesian geometry or contact network, provided they preserve the same statistical interaction pattern around the focal entity over a certain time window. Different molecular configurations can therefore belong to the same state if they have similar time-averaged patterns of interaction partners and degree of engagement. Examples include:
+
 - **Translocation & Crowding**: Characterizing how the interaction environment of a cargo:transport-receptor complex changes as it traverses the central channel of the nuclear pore complex (NPC).
 - **Macromolecular Binding & Recognition**: Distinguishing strongly, partially, and weakly engaged states between interacting binding partners or flexible interfaces.
-- **Conformational & Folding Dynamics**: Mapping peptide or disordered protein transitions across intramolecular contact patterns (e.g., Chignolin peptide folding).
-
-In the accompanying manuscript, we applied iMSM at two disparate resolutions: coarse-grained simulations of transport through an entire NPC and atomistic simulations of a protein motif exchanging contacts with a transport receptor.
 - **Conformational & Folding Dynamics**: Mapping peptide or disordered protein transitions across intramolecular contact patterns (e.g., Chignolin peptide folding).
 
 In the accompanying manuscript, we applied iMSM at two disparate resolutions: coarse-grained simulations of transport through an entire NPC and atomistic simulations of a protein motif exchanging contacts with a transport receptor.
@@ -49,21 +40,13 @@ In the accompanying manuscript, we applied iMSM at two disparate resolutions: co
    from which stationary distributions, implied timescales, transport observables, and pathway fluxes are estimated.
 
 > **Modeling Choices vs. Inferred States**: The focal entity, interacting components, contact criteria, window duration, and clustering resolution are user modeling choices, whereas state assignments and transition probabilities are inferred directly from the trajectories. These choices determine what the model can resolve. Each application requires adequate sampling and validation of the inferred kinetics.
-> **Modeling Choices vs. Inferred States**: The focal entity, interacting components, contact criteria, window duration, and clustering resolution are user modeling choices, whereas state assignments and transition probabilities are inferred directly from the trajectories. These choices determine what the model can resolve. Each application requires adequate sampling and validation of the inferred kinetics.
 
 ---
 
 ## Key Features
 
 - **Modular MSM Pipeline**: End-to-end workflow consisting of four software stages:
-- **Modular MSM Pipeline**: End-to-end workflow consisting of four software stages:
   1. `Categorization` — extracts discrete intermolecular or intramolecular interaction signatures across simulation frames.
-  2. `Embedding` — converts interaction statistics into numerical representations for clustering.
-  3. `Clustering` — identifies recurring interaction states.
-  4. `MSM Estimation` — estimates transition rate generators, implied timescales, stationary distributions, and committor probabilities and transition pathways.
-- **Nuclear Pore Complex (NPC) Extension**: Specialized tools for analyzing high-throughput nuclear pore complex Brownian dynamics simulations, multi-site FG-repeat sliding, and karyopherin (KAP) translocation.
-
-**Optional symmetry-aware clustering.** iMSMs do not require symmetry. Even dynamic, fuzzy assemblies can have statistically equivalent environments, as in many transport pores. For the NPC, we adapted k-means to exploit this equivalence and improve sampling statistics, calling this symmetry-constrained k-means (`SKM`).[^skm] Future extensions could exploit other symmetries, such as approximate rotational symmetry in spherical condensates where supported by their internal dynamics.
   2. `Embedding` — converts interaction statistics into numerical representations for clustering.
   3. `Clustering` — identifies recurring interaction states.
   4. `MSM Estimation` — estimates transition rate generators, implied timescales, stationary distributions, and committor probabilities and transition pathways.
