@@ -7,14 +7,15 @@
 *.pyc
 *.rmf
 *.dcd
-*.dms
+*.dms@
 *.pdb
 *.mp4
 *.mov
+*.pdf
 .vscode
 .agents
 .ipynb_checkpoints
-old_notebooks
+/old_notebooks/*
 data
 __pycache__
 iMSM.egg-info

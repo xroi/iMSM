@@ -123,9 +123,11 @@ fig_d = comparison_vertical_plot(
     show_arrows=True,
     arrow_opacity=0.25,
     show_stationary_dist=True,
+    stationary_dist_fontsize=44,
     legend_bbox_to_anchor=(0.05, 0.96),
     show_colorbar=False
 )
 save_path_d = "plots/figure_5/panel_d"
 os.makedirs(os.path.dirname(save_path_d), exist_ok=True)
 fig_d.savefig(save_path_d + ".png", bbox_inches='tight', dpi=300)
+# %%

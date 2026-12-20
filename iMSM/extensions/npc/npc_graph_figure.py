@@ -14,6 +14,7 @@ from matplotlib.ticker import FuncFormatter
 from matplotlib.patches import Wedge, FancyBboxPatch
 import matplotlib.patches as patches
 import matplotlib.patheffects as path_effects
+from matplotlib.path import Path
 import networkx as nx
 import itertools as it
 from iMSM.extensions.npc.npc_utils import get_sorted_anchor_coordinates, get_sorted_anchor_coordinates_np, infinitesimal_generator, stationary_distribution, radius_a_to_kda
@@ -1220,6 +1221,95 @@ def comparison_plot_custom(
 
 
 
+def _cluster_spatial_centroids(clusters, coordinate_edges):
+    """Compute the exact mean XYZ of sample_from_cluster for repeatable spoke selection."""
+    edges = np.array([coordinate_edges[i] for i in range(clusters.shape[1])])
+    z_min, z_max, r_min, r_max, phi_min, phi_max = edges.T
+    # Uniform area in an annular sector gives radial density proportional to r.
+    mean_radius = (2 / 3) * (r_max**3 - r_min**3) / (r_max**2 - r_min**2)
+    angle = (phi_min + phi_max) / 2
+    projected_radius = mean_radius * np.sinc((phi_max - phi_min) / (2 * np.pi))
+    # Full circles (nucleus and cytoplasm) contribute no lateral displacement.
+    projected_radius[[0, -1]] = 0
+    centers = np.column_stack((
+        projected_radius * np.cos(angle),
+        projected_radius * np.sin(angle),
+        (z_min + z_max) / 2,
+    ))
+    return (clusters @ centers) / clusters.sum(axis=1, keepdims=True)
+
+
+def _stagger_vertical_pies(states):
+    # Keep the measured Z positions and bulk anchors while alternating the pore pies.
+    for state in states:
+        if state['is_nuc'] or state['is_cyt']:
+            state['center'][1] = -35.0 if state['is_nuc'] else 35.0
+
+    states.sort(key=lambda state: state['center'][1])
+    pore_index = 0
+    for state in reversed(states):
+        if not (state['is_nuc'] or state['is_cyt']):
+            state['center'][0] = -3.5 if pore_index % 2 == 0 else 3.5
+            state['radius'] *= 1.35
+            pore_index += 1
+
+    for i, state in enumerate(states):
+        for other in states[i + 1:]:
+            delta = other['center'] - state['center']
+            # Leave room for arrows to approach each pie horizontally.
+            radius_sum = state['radius'] + other['radius']
+            scale = min(1.0, (np.linalg.norm(delta) - 0.65) / radius_sum)
+            for pie in (state, other):
+                pie['radius'] = min(pie['radius'] * scale, abs(delta[1]) - 0.85)
+
+
+def _vertical_transition_path(source, target, lane_x, side, source_port, target_port,
+                              source_bend, target_bend):
+    # Join the pie rims to an outside lane with rounded corners.
+    start_x, start_y = source['center']
+    end_x, end_y = target['center']
+    direction = 1 if end_y > start_y else -1
+    start_y += source_port
+    end_y += target_port
+    start_x += side * (np.sqrt(source['radius'] ** 2 - source_port ** 2) + 0.32)
+    end_x += side * (np.sqrt(target['radius'] ** 2 - target_port ** 2) + 0.32)
+    start_corner = lane_x - side * min(1.7, abs(lane_x - start_x) / 2)
+    end_corner = lane_x - side * min(1.7, abs(lane_x - end_x) / 2)
+    return Path(
+        [(start_x, start_y), (start_corner, start_y),
+         (lane_x, start_y), (lane_x, start_y + direction * source_bend),
+         (lane_x, end_y - direction * target_bend),
+         (lane_x, end_y), (end_corner, end_y), (end_x, end_y)],
+        [Path.MOVETO, Path.LINETO, Path.CURVE3, Path.CURVE3,
+         Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO],
+    )
+
+
+def _direct_vertical_transition(states, i, j):
+    source, target = states[i], states[j]
+    delta = target['center'] - source['center']
+    distance = np.linalg.norm(delta)
+    direction = delta / distance
+    # Opposite directions take parallel tracks on opposite sides of the center line.
+    offset = min(0.85, 0.5 * min(source['radius'], target['radius']))
+    sideways = offset * np.array([-direction[1], direction[0]])
+    start_trim = np.sqrt((source['radius'] + 0.4) ** 2 - offset ** 2)
+    end_trim = np.sqrt((target['radius'] + 0.4) ** 2 - offset ** 2)
+    length = distance - start_trim - end_trim
+    if length < 1.25:
+        return None
+
+    start = source['center'] + sideways + start_trim * direction
+    for k, other in enumerate(states):
+        if k in (i, j):
+            continue
+        to_center = other['center'] - start
+        closest = np.clip(to_center @ direction, 0, length) * direction
+        if np.linalg.norm(to_center - closest) < other['radius'] + 0.55:
+            return None
+    return Path([start, start + length * direction])
+
+
 def comparison_vertical_plot(
     tm_paths: List[str],
     cluster_paths: List[str],
@@ -1250,7 +1340,8 @@ def comparison_vertical_plot(
     show_y_axis: bool = True,
     legend_ncol: Optional[int] = None,
     legend_loc: str = "upper center",
-    legend_frameon: bool = False
+    legend_frameon: bool = False,
+    stationary_dist_fontsize: float = 31
 ) -> plt.Figure:
     num_plots = len(tm_paths)
     plot_data = []
@@ -1328,48 +1419,13 @@ def comparison_vertical_plot(
             except np.linalg.LinAlgError:
                 pass
         
-        # Map microstates to spokes
-        def get_microstate_spoke(m: int):
-            if m == 0 or m == 457:
-                return None
-            if 1 <= m <= 8:
-                return m - 1
-            if 225 <= m <= 232:
-                return m - 225
-            if 449 <= m <= 456:
-                return m - 449
-            adj = m - 9 if m < 225 else m - 17
-            return (adj // 2) % 8
+        centroids = _cluster_spatial_centroids(clusters, coordinate_edges)
+        angles = np.arctan2(centroids[:, 1], centroids[:, 0])
+        # Half-open 45-degree sectors centered on the spoke axes, with spoke 0 at +X.
+        spokes = np.floor((angles + np.pi / 8) / (np.pi / 4)).astype(int) % 8
+        good_cluster_indices = [i for i in idx_trans if spokes[i] == spoke_index]
+        good_cluster_indices.extend(sorted(idx_nuc + idx_cyt))
 
-        # Pick clusters of interest dynamically
-        spoke_0_indices = []
-        for i, cluster in enumerate(clusters):
-            if not (cluster[0] >= 0.75 or cluster[-1] >= 0.75):
-                spoke_masses = np.zeros(8)
-                for m in range(1, 457):
-                    s = get_microstate_spoke(m)
-                    if s is not None:
-                        spoke_masses[s] += cluster[m]
-                if np.argmax(spoke_masses) == spoke_index:
-                    spoke_0_indices.append(i)
-                    
-        connected_bulk_indices = []
-        for i, cluster in enumerate(clusters):
-            if cluster[0] >= 0.75 or cluster[-1] >= 0.75:
-                connected_bulk_indices.append(i)
-                    
-        good_cluster_indices = spoke_0_indices + connected_bulk_indices
-        
-        # Calculate Z centroids (X is 0)
-        n_samples = 2000
-        mus = []
-        for idx_c in good_cluster_indices:
-            cluster = clusters[idx_c]
-            spatial_coordinates = sample_from_cluster(cluster, n_samples, coordinate_edges)
-            z_coords = spatial_coordinates[:, 2]
-            mus.append(np.array([0.0, np.mean(z_coords)]))
-        mus = np.array(mus)
-        
         # Initialize list of states to be merged
         states = []
         safe_pi_for_indices = np.array([pi[c] if c < len(pi) else 0.0 for c in good_cluster_indices])
@@ -1383,7 +1439,7 @@ def comparison_vertical_plot(
             is_nuc = rads[0] > 0.75
             is_cyt = rads[-1] > 0.75
             
-            center_pos = mus[i].copy()
+            center_pos = np.array([0.0, centroids[idx_c, 2]])
             if is_nuc:
                 center_pos[1] = -35.0
             elif is_cyt:
@@ -1455,48 +1511,41 @@ def comparison_vertical_plot(
             states.pop(i)
             states.append(new_state)
             
-        states.sort(key=lambda s: s['center'][1])
-        
+        _stagger_vertical_pies(states)
+
+        transitions = []
+        if show_arrows_list[idx]:
+            for i in range(len(states)):
+                for j in range(len(states)):
+                    if i == j or (neighbor_only and abs(j - i) != 1):
+                        continue
+                    rate = get_rate(i, j, states, pi, Q)
+                    if neighbor_only or rate > min_rate:
+                        transitions.append({'i': i, 'j': j, 'rate': rate})
         plot_data.append({
             'states': states,
             'pi': pi,
-            'Q': Q,
             'q_nuc': q_nuc,
-            'q_cyt': q_cyt
+            'q_cyt': q_cyt,
+            'transitions': transitions,
         })
-        
-    # 2. Find unified label_col_x and max_rate_all across all subplots
-    global_max_x_mid = 0.0
-    max_rate_all = -np.inf
-    for idx, data in enumerate(plot_data):
-        states = data['states']
-        pi = data['pi']
-        Q = data['Q']
-        if not show_arrows_list[idx]:
-            continue
-        for i in range(len(states)):
-            for j in range(len(states)):
-                if i == j:
-                    continue
-                rate = get_rate(i, j, states, pi, Q)
-                
-                if (abs(j - i) == 1) if neighbor_only else (rate > min_rate):
-                    if rate > max_rate_all:
-                        max_rate_all = rate
-                
-                if (abs(j - i) == 1) if neighbor_only else (rate > 0.05):
-                    p1 = states[i]['center']
-                    p2 = states[j]['center']
-                    dy = p2[1] - p1[1]
-                    abs_diff = abs(j - i)
-                    rad_val = 0.08 + 0.075 * abs_diff
-                    x_mid = 0.5 * rad_val * abs(dy)
-                    if x_mid > global_max_x_mid:
-                        global_max_x_mid = x_mid
 
-    if global_max_x_mid == 0.0:
-        global_max_x_mid = 4.0
-    label_col_x = global_max_x_mid + 3.5
+    max_rate_all = max(
+        (edge['rate'] for data in plot_data for edge in data['transitions']),
+        default=0.0,
+    )
+    max_extent = max(
+        (abs(state['center'][0]) + state['radius']
+         for data in plot_data for state in data['states']),
+        default=0.0,
+    )
+    max_span = max(
+        (abs(edge['j'] - edge['i']) for data in plot_data for edge in data['transitions']),
+        default=0,
+    )
+    lane_start = max_extent + 1.8
+    lane_end = lane_start + 0.9 * max(0, max_span - 1)
+    label_col_x = lane_end + 3.4
 
     effective_min_rate = min_rate if min_rate > 0.0 else 1e-4
     if max_rate_all <= effective_min_rate:
@@ -1510,18 +1559,9 @@ def comparison_vertical_plot(
     
     # 3. Figure Setup
     y_min, y_max = -40.0, 40.0
-    if rate_based_thickness:
-        half_width = global_max_x_mid + 1.5
-        xlim_left = -half_width
-        xlim_right = half_width
-    else:
-        half_width = label_col_x + 1.8
-        xlim_left = -half_width - 1.5
-        xlim_right = half_width + 3.0
-        
-    if xlim is not None:
-        xlim_left, xlim_right = xlim
-        
+    half_width = lane_end + 1.5 if rate_based_thickness else label_col_x + 3.4
+    xlim_left, xlim_right = xlim if xlim is not None else (-half_width, half_width)
+
     data_width = xlim_right - xlim_left
     data_height = y_max - y_min
     
@@ -1575,7 +1615,6 @@ def comparison_vertical_plot(
         data = plot_data[idx]
         states = data['states']
         pi = data['pi']
-        Q = data['Q']
         q_nuc = data['q_nuc']
         q_cyt = data['q_cyt']
         
@@ -1587,8 +1626,7 @@ def comparison_vertical_plot(
             ax.set_title(title_text, fontsize=49)
         
         # Draw states
-        circles = []
-        for i, state in enumerate(states):
+        for state in states:
             center_x, center_y = state['center']
             radius = state['radius']
             cluster = state['makeup']
@@ -1601,18 +1639,11 @@ def comparison_vertical_plot(
                 else:
                     color = 'white'
                     edgecolor = 'white'
-                center_y = -35 if rads[0] > 0.75 else 35
-                state['center'][1] = center_y
                 circle = plt.Circle((center_x, center_y), radius=radius, facecolor=color, edgecolor=edgecolor, linewidth=1, zorder=5)
                 ax.add_patch(circle)
-                circles.append(circle)
                 text_str = 'Nucleus' if rads[0] > 0.75 else 'Cytoplasm'
                 ax.text(center_x, center_y, text_str[0], fontsize=54, color='black', ha='center', va='center', zorder=6, fontfamily='Roboto Condensed')
             else:
-                c_patch = plt.Circle((center_x, center_y), radius=radius, facecolor='none', edgecolor='none', zorder=0)
-                ax.add_patch(c_patch)
-                circles.append(c_patch)
-                
                 if color_by_list[idx] == "committor":
                     valid_indices = [c for c in state['indices'] if c < len(q_nuc) and c < len(pi)]
                     if len(valid_indices) > 0 and sum(pi[c] for c in valid_indices) > 0:
@@ -1741,83 +1772,91 @@ def comparison_vertical_plot(
             # Show stationary distribution number if specified
             if show_stationary_dist_list[idx]:
                 pi_str = f"{state['pi'] * 100:.1f}%"
-                ax.text(center_x + radius + 0.6, center_y, pi_str, fontsize=53, ha='left', va='center', color='#1d4ed8',
-                        bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.85))
-        
-        # Collect active transitions for overlap resolution
-        active_transitions = []
-        if show_arrows_list[idx]:
-            for i in range(len(states)):
-                for j in range(len(states)):
-                    if i == j:
-                        continue
-                    rate = get_rate(i, j, states, pi, Q)
-                    
-                    if (abs(j - i) == 1) if neighbor_only else (rate > min_rate):
-                        p1 = states[i]['center']
-                        p2 = states[j]['center']
-                        d = p2 - p1
-                        dist = np.linalg.norm(d)
-                        if dist == 0:
-                            continue
-                        active_transitions.append({
-                            'i': i,
-                            'j': j,
-                            'p1': p1,
-                            'p2': p2,
-                            'rate': rate,
-                            'diff': j - i,
-                            'y_mid': (p1[1] + p2[1]) / 2.0
-                        })
-                    
-        # Helper to resolve overlaps along Y axis
-        def resolve_overlaps(y_coords, min_dist=4.0, max_iter=1000):
-            y = np.array(y_coords, dtype=float)
-            n = len(y)
-            if n <= 1:
-                return y
-            idx = np.argsort(y)
-            y_sorted = y[idx]
-            for _ in range(max_iter):
-                moved = False
-                for i in range(n - 1):
-                    d = y_sorted[i+1] - y_sorted[i]
-                    if d < min_dist:
-                        overlap = min_dist - d
-                        y_sorted[i] -= overlap * 0.5
-                        y_sorted[i+1] += overlap * 0.5
-                        moved = True
-                if not moved:
-                    break
-            y_out = np.zeros_like(y)
-            y_out[idx] = y_sorted
-            return y_out
+                label_side = -1 if center_x > 0 else 1
+                label_y = center_y
+                if data['transitions']:
+                    # Leave the horizontal approaches and arrowheads visible beside the pie.
+                    label_y = max(
+                        (center_y - 3.2, center_y + 3.2),
+                        key=lambda y: min(
+                            y - y_min, y_max - y,
+                            *(abs(y - other['center'][1]) for other in states if other is not state),
+                        ),
+                    )
+                ax.text(center_x + label_side * (radius + 0.4), label_y, pi_str,
+                        fontsize=stationary_dist_fontsize, ha='right' if label_side < 0 else 'left',
+                        va='center', color='#1d4ed8', zorder=8,
+                        bbox=dict(boxstyle="round,pad=0.08", fc="white", ec="none", alpha=0.85))
 
-        left_trans = [t for t in active_transitions if t['diff'] < 0]
-        right_trans = [t for t in active_transitions if t['diff'] > 0]
-        
-        if left_trans:
-            y_left_adj = resolve_overlaps([t['y_mid'] for t in left_trans])
-            for t, y in zip(left_trans, y_left_adj):
-                t['y_label'] = y
-                
-        if right_trans:
-            y_right_adj = resolve_overlaps([t['y_mid'] for t in right_trans])
-            for t, y in zip(right_trans, y_right_adj):
-                t['y_label'] = y
+        # Within these horizontal bands, the rounded approaches clear every other pie.
+        approach_bands = [
+            min(2.1, min(
+                (abs(state['center'][1] - other['center'][1]) - other['radius'] - 0.42
+                 for other in states if other is not state),
+                default=2.1,
+            ))
+            for state in states
+        ]
+        transitions = data['transitions']
+        for edge in transitions:
+            i, j = edge['i'], edge['j']
+            # The numeric rate labels use leaders attached to the outside lanes.
+            if rate_based_thickness and abs(i - j) == 1:
+                direct_path = _direct_vertical_transition(states, i, j)
+                if direct_path is not None:
+                    edge['path'] = direct_path
 
-        for t in left_trans + right_trans:
-            i, j = t['i'], t['j']
-            p1, p2 = t['p1'], t['p2']
-            diff = t['diff']
-            rate = t['rate']
-            y_mid = t['y_mid']
-            y_label = t['y_label']
-            
-            abs_diff = abs(diff)
-            rad_val = 0.08 + 0.05 * abs_diff
-            rad = rad_val
-            
+        for side in (-1, 1):
+            edges = [edge for edge in transitions
+                     if 'path' not in edge and side * (edge['j'] - edge['i']) > 0]
+            if not edges:
+                continue
+
+            # Spread arrowheads and tails along the pie rim in endpoint order.
+            for i, state in enumerate(states):
+                # Fan longer routes away from shorter routes at shared endpoints.
+                incident = sorted(
+                    ((edge['i'] + edge['j'] - i, edge) for edge in edges
+                     if i in (edge['i'], edge['j'])),
+                    key=lambda entry: entry[0],
+                    reverse=True,
+                )
+                spread = min(state['radius'] * 0.55, approach_bands[i] * 0.6)
+                offsets = np.linspace(-spread, spread, len(incident)) if len(incident) > 1 else [0.0]
+                for (_, edge), offset in zip(incident, offsets):
+                    edge['source_port' if edge['i'] == i else 'target_port'] = offset
+
+            frame_edge = xlim_right if side > 0 else -xlim_left
+            label_x = min(label_col_x, frame_edge - 1.9)
+            last_lane = min(lane_end, frame_edge - 0.8 if rate_based_thickness else label_x - 1.6)
+            first_lane = max(max_extent + 0.8, min(lane_start, last_lane))
+            lane_step = max(0.0, last_lane - first_lane) / max(1, max_span - 1)
+            for edge in edges:
+                i, j = edge['i'], edge['j']
+                # Shift disjoint spans into the same lane and draw longer ones farther out.
+                lane_x = side * (first_lane + (abs(j - i) - 1) * lane_step)
+                source_port, target_port = edge['source_port'], edge['target_port']
+                y1, y2 = states[i]['center'][1] + source_port, states[j]['center'][1] + target_port
+                bend_limit = abs(y2 - y1) / 3
+                path = _vertical_transition_path(
+                    states[i], states[j], lane_x, side, source_port, target_port,
+                    min(approach_bands[i] - abs(source_port), bend_limit),
+                    min(approach_bands[j] - abs(target_port), bend_limit),
+                )
+                edge.update(path=path, lane_x=lane_x, y_mid=(y1 + y2) / 2, label_x=side * label_x)
+
+            if not rate_based_thickness:
+                # Space the rate labels while keeping the leaders outside the pies.
+                edges.sort(key=lambda edge: edge['y_mid'])
+                spacing = min(4.0, (y_max - y_min - 4) / max(1, len(edges) - 1))
+                y_label = y_min + 2 - spacing
+                for k, edge in enumerate(edges):
+                    upper = y_max - 2 - spacing * (len(edges) - 1 - k)
+                    y_label = np.clip(edge['y_mid'], y_label + spacing, upper)
+                    edge['y_label'] = y_label
+
+        for edge in sorted(transitions, key=lambda edge: edge['rate']):
+            rate = edge['rate']
             if rate_based_thickness:
                 clipped_rate = np.clip(rate, effective_min_rate, max_rate_all)
                 log_min = np.log10(effective_min_rate)
@@ -1832,46 +1871,48 @@ def comparison_vertical_plot(
                 alpha = 0.8 * arrow_opacity_list[idx]
                 color = 'black'
                 
+            path = edge['path']
+            if 'lane_x' in edge:
+                # A thin white outline keeps an exterior route distinct at crossings.
+                effects = [path_effects.withStroke(
+                    linewidth=lw + 1.7, foreground=(1, 1, 1, min(0.9, 2 * alpha)),
+                )]
+            else:
+                # Fit the head into short gaps between neighboring pies.
+                length = np.linalg.norm(path.vertices[1] - path.vertices[0])
+                mutation_scale = min(mutation_scale, 8 * length)
+                effects = []
+
             arrow = patches.FancyArrowPatch(
-                posA=(p1[0], p1[1]),
-                posB=(p2[0], p2[1]),
-                patchA=circles[i],
-                patchB=circles[j],
-                arrowstyle=f"-|>,head_width=1.2,head_length=2.4",
-                connectionstyle=f"arc3,rad={rad}",
+                path=path,
+                arrowstyle="-|>,head_width=0.38,head_length=0.65",
                 mutation_scale=mutation_scale,
                 color=color,
                 alpha=alpha,
                 lw=lw,
-                shrinkA=1.0,
-                shrinkB=1.0,
-                zorder=4
+                capstyle='round',
+                joinstyle='round',
+                path_effects=effects,
+                zorder=4,
             )
             ax.add_patch(arrow)
-            
-            x_mid = 0.5 * rad * (p2[1] - p1[1])
-            
+
             if not rate_based_thickness:
-                if diff > 0:
-                    text_x = label_col_x + 2.5
-                    text_color = 'white'
-                    box_fc = "#cc7043"
-                    box_ec = "#b35a2b"
+                text_x, y_label = edge['label_x'], edge['y_label']
+                if edge['j'] > edge['i']:
+                    box_fc, box_ec = "#cc7043", "#b35a2b"
                 else:
-                    text_x = -label_col_x
-                    text_color = 'white'
-                    box_fc = "#4a6fa5"
-                    box_ec = "#3b5984"
-                
-                ax.plot([x_mid, text_x], [y_mid, y_label], color='gray', linestyle='--', linewidth=2.0, zorder=3)
-                
+                    box_fc, box_ec = "#4a6fa5", "#3b5984"
+                ax.plot([edge['lane_x'], text_x], [edge['y_mid'], y_label],
+                        color='gray', linestyle='--', linewidth=2.0, zorder=3)
+
                 if rate < 0.001:
                     rate_str = f"{rate:.1e}"
                 else:
                     rate_str = f"{rate:.3f}"
                     if rate_str.startswith("0."):
                         rate_str = rate_str[1:]
-                ax.text(text_x, y_label, rate_str, color=text_color, fontsize=41, ha='center', va='center',
+                ax.text(text_x, y_label, rate_str, color='white', fontsize=32, ha='center', va='center',
                         zorder=8, bbox=dict(boxstyle="round,pad=0.15", fc=box_fc, ec=box_ec, lw=0.8, alpha=0.9))
                         
     if show_colorbar and rate_based_thickness and any(show_arrows_list):
